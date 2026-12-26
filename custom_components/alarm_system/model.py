@@ -58,6 +58,8 @@ class AlarmModel:
             if "channel" in payload and payload["channel"] != old["channel"]:
                 raise ValueError("Der Benachrichtigungskanal ist unveränderlich")
             record = dict(old, **payload)
+            if "speech_seconds" in payload and "auto_speech" not in payload:
+                record["auto_speech"] = payload["speech_seconds"] is None
         registry = dict(self.data["alarm_types"], **{kind: record})
         validated = normalize_alarm_types(registry)
         self.data["alarm_types"] = validated
@@ -316,6 +318,7 @@ class AlarmModel:
         return incident
 
     def normal(self, alarm_key, source_id):
+        self.data.get("direct_signals", {}).pop(f"{alarm_key}|{source_id}", None)
         self.data["suppressed"].pop(f"{alarm_key}|{source_id}", None)
         for i in self.data["incidents"].values():
             if i["alarm_key"] == alarm_key and source_id in i["sources"]:

@@ -92,7 +92,7 @@ test('information source keeps its message settings without an event group', () 
   p.renderWizard();
   assert.match(root.innerHTML, /Art der Meldung<select name="type">/);
   assert.match(root.innerHTML, /Benachrichtigungstext/);
-  assert.match(root.innerHTML, /name="silent"/);
+  assert.doesNotMatch(root.innerHTML, /name="silent"/);
   assert.doesNotMatch(root.innerHTML, /name="detection"|alarm_key|Gemeinsames Alarmereignis/);
   assert.doesNotThrow(() => p.validateWizard());
 });
@@ -337,23 +337,18 @@ test('Android sensor requirements follow assigned profile outputs and the device
 });
 
 
-test('information and warning retain every output switch when renamed or disabled', () => {
+test('visual messages expose only push and browser controls', () => {
   const p = panel();
-  for (const id of ['INFO', 'WARNING']) {
-    const info = {...p.typeChoices().find(t => t.id === id), name: 'Eigene Meldung', push: false, sound: false, speech: false, popup: false};
-    const html = p.alarmTypeFields(info);
-    for (const key of ['push', 'sound', 'speech', 'popup']) assert.match(html, new RegExp('name="'+key+'"'));
-    assert.match(html, /ohne „Ich komme“/);
-    assert.match(html, /Benachrichtigungstext des Melders vorgelesen/);
-    assert.match(html, /Das Garagentor ist noch offen/);
-    assert.doesNotMatch(html, /name="priority"/);
-    p.alarmTypeDraft = info;
-    const values = {speech: {type: 'checkbox', checked: true}, speech_template: {value: 'Bitte das Tor schließen.'}};
-    const result = p.captureAlarmType({querySelector: selector => values[selector.match(/"(.*?)"/)[1]]});
-    assert.equal(result.speech, true);
-    assert.equal(result.push, false);
-    assert.equal(result.mode, 'message');
-    assert.equal(result.speech_template, 'Bitte das Tor schließen.');
+  for (const id of ['INFO','WARNING']) {
+    const info = {...p.typeChoices().find(t=>t.id===id), sound:true,speech:true};
+    const html=p.alarmTypeFields(info);
+    assert.match(html,/name="push"/);
+    assert.match(html,/name="popup"/);
+    assert.doesNotMatch(html,/name="(sound|speech|speech_template|priority)"/);
+    p.alarmTypeDraft=info;
+    const saved=p.captureAlarmType({querySelector:()=>null});
+    assert.equal(saved.sound,false);
+    assert.equal(saved.speech,false);
   }
 });
 

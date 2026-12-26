@@ -1,5 +1,13 @@
 # Änderungen
 
+## 0.5.18 (lokaler Teststand)
+
+- Alarme, Verlauf, Einrichtung und Diagnose getrennt. Bestehende Geräte bleiben beim freiwilligen Nachtest aktiv. Abbruch zählt nicht als bestandene Prüfung.
+- Gezieltes Entfernen mit gesonderter Bestätigung bei ausstehender Wiederherstellung. Keine neue Kategorieeinrichtung für deaktivierte Geräte.
+- Direkte Eingänge mit optionalem booleschem active und getrennten Standardgruppen. INFO und WARNING bleiben visuell, auch bei älteren Audioeinstellungen.
+- Geschätzte Sprachdauer, Android-Sprachfallback bei fehlenden Sensoren, frühe visuelle Benachrichtigung für Android-Geräte mit Push und Ton bei belegtem Transport.
+- Praktischer HA- und Gerätetest steht aus. Details in docs/NOTIFY_0518.md.
+
 ## 0.5.17 – geprüfter Stand für die praktische Geräteprüfung
 
 - Fasst die Korrekturen seit 0.5.7 für Alarmfenster, Rückmeldungen, Sensorverfügbarkeit, Imports und Entladen zusammen.

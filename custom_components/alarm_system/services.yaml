@@ -9,6 +9,11 @@ raise_alarm:
       example: FIRE
       selector:
         text:
+    active:
+      name: Eingang aktiv
+      description: True löst einmal aus. False setzt denselben Eingang zurück. Ohne Wert klassischer Einzelaufruf.
+      selector:
+        boolean:
     alarm_key:
       name: Ereignisgruppe
       example: fire_house

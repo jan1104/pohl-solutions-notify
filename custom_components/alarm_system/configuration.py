@@ -106,7 +106,7 @@ def prepare_import(current, document, accounts, states, notify_actions):
         device.pop('tested_at', None)
         for key in ('setup_pending', 'setup_categories', 'setup_error', 'setup_running',
                     'setup_restore_pending', 'restore_pending', 'setup_retry_at',
-                    'test_session', '_sensor_phone', '_audio_baseline'):
+                    'test_session', 'required_tests', 'restore_values', '_sensor_phone', '_audio_baseline'):
             device.pop(key, None)
         staged.data['devices'][did] = device
     for sid, record in document['sources'].items():
@@ -123,7 +123,7 @@ def completed_device_tests(data, device):
     """Tests count only for the current verification session and after completion."""
     session = device.get("test_session")
     return {i["type"] for i in data.get("incidents", {}).values()
-            if session and i.get("test_device") == device["id"]
+            if session and not i.get("aborted") and i.get("test_device") == device["id"]
             and i.get("test_session") == session and i.get("status") in ("ended", "false_alarm")}
 
 

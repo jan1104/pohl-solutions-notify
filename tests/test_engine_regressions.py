@@ -284,6 +284,7 @@ class EngineRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fire-phone", self.engine.model.data["leases"])
 
     async def test_tone_and_speech_keep_configured_sequence(self):
+        self.engine.model.profile("FIRE")["auto_speech"] = False
         self.fire_phone.update(sound=True, speech=True, fire_seconds=3, speech_seconds=4)
         self.engine.model.data["leases"]["fire-phone"] = {
             "incident_id": self.fire["id"], "playback_id": "both", "ringer": "normal", "volume": 2}

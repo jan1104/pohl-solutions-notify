@@ -4,7 +4,9 @@ Benachrichtigungen und Alarmverwaltung für **Home Assistant**, entwickelt unter
 der Marke **Pohl Solutions**. Die Anwendung wird als Custom-Integration innerhalb
 von Home Assistant betrieben; sie ist keine eigenständige Smartphone-App.
 
-**Softwarestand:** 0.5.17 · **Integration-Domain:** `alarm_system`
+**Softwarestand:** 0.5.18 · **Integration-Domain:** `alarm_system`
+
+**Lokale Testversion.** [Bedienung, Node-RED und Grenzen von 0.5.18](docs/NOTIFY_0518.md) haben Vorrang vor früheren Anleitungen.
 
 ## Funktionen
 
@@ -25,7 +27,7 @@ von Home Assistant betrieben; sie ist keine eigenständige Smartphone-App.
    nach **Pohl Solutions Alarm Notify** suchen.
 4. Eine Standortkennung vergeben und danach in der Seitenleiste **Alarme**
    Benutzer, Geräte und Melder einrichten.
-5. Die Geräteprüfung für Feuer und Einbruch vollständig durchführen und abschließen.
+5. Die angezeigten Prüfungen je Gerät durchführen und bestätigen.
 
 Details, Voraussetzungen und Aktualisierung: [Installationsanleitung](docs/INSTALLATION.md).
 
@@ -49,7 +51,7 @@ Details, Voraussetzungen und Aktualisierung: [Installationsanleitung](docs/INSTA
 
 ## Entwicklungsstand
 
-Der Ausgangsstand 0.3.24 stammt aus der bereitgestellten ZIP. Der lokale Stand 0.5.17
+Der Ausgangsstand 0.3.24 stammt aus der bereitgestellten ZIP. Der lokale Stand 0.5.18
 enthält Korrekturen für parallele Alarmzustellung, ereignisbezogene Rückmeldungen,
 Android-Wiederherstellung sowie Konten- und Bildzugriffe. Zusätzlich werden
 Startfehler aufgeräumt, Verwaltungskennungen geprüft und importierte Testsitzungen zurückgesetzt.

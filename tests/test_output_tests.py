@@ -58,15 +58,14 @@ class OutputTestTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.model.data['leases'])
         self.assertNotIn('test_session', self.device)
 
-    async def test_message_test_uses_real_source_text_and_never_pushes_as_side_effect(self):
+    async def test_message_probe_rejects_audio_even_for_legacy_profile(self):
         self.engine.model.upsert_alarm_type({'id': 'INFO', 'speech': True})
         source = self.engine.model.register_source({'id': 'garage', 'name': 'Tor', 'entity_id': 'binary_sensor.garage',
             'type': 'INFO', 'area': 'Hof', 'message': 'Das Tor steht offen.'}, 'off')
         before = deepcopy(self.engine.model.data['signal_values'])
-        result = await output_tests.run_output_test(self.engine, self.payload('speech', alarm_type='INFO', source_id=source['id']))
-        self.assertFalse(result['example'])
-        self.assertEqual(self.engine.send.await_args.args[1]['data']['tts_text'], 'Test. Das Tor steht offen.')
-        self.assertEqual(self.engine.send.await_count, 1)
+        with self.assertRaises(ValueError):
+            await output_tests.run_output_test(self.engine, self.payload('speech', alarm_type='INFO', source_id=source['id']))
+        self.engine.send.assert_not_awaited()
         self.assertEqual(self.engine.model.data['signal_values'], before)
 
     async def test_profile_and_device_switches_must_both_allow_output(self):

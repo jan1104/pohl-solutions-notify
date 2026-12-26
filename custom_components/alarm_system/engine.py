@@ -23,6 +23,12 @@ _LOGGER = logging.getLogger(__name__)
 _PLAYBACK_RECEIPT_TIMEOUT = 10
 
 
+def estimate_speech_seconds(text):
+    """Estimate a repeat window, never claim a playback receipt."""
+    pauses = sum(text.count(c) for c in ".!?,:;")
+    return max(2.0, max(len(text.split()) / 2.4, len(text) / 14) + pauses * .22 + .65)
+
+
 class AlarmEngine:
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
@@ -84,6 +90,7 @@ class AlarmEngine:
                     for sid, source in i['sources'].items():
                         if source['active']:
                             self.model.end_source(i['id'], sid, None)
+                    i["aborted"] = True
                     self.model.log('test_aborted', incident=i, text='Gerätetest nach HA-Neustart beendet')
                 elif i["status"] == "open":
                     i["next_due"] = 0
@@ -174,11 +181,49 @@ class AlarmEngine:
             raise HomeAssistantError('Unbekannte Alarmart') from err
         if user_id:
             await self.actor(user_id, {"type": data["type"]})
+        data = dict(data)
+        data.setdefault("alarm_key", "direct_" + data["type"])
+        data.setdefault("source_id", "manual")
+        if "active" in data:
+            # One rising edge per input. The falling edge rearms the source.
+            active = data.pop("active")
+            key, sid = data["alarm_key"], data["source_id"]
+            if type(active) is not bool or not key.strip() or not sid.strip() or "|" in key + sid:
+                raise HomeAssistantError("Ungültiges Signal oder ungültige Melderkennung")
+            async with self.lock:
+                signals = self.model.data.setdefault("direct_signals", {})
+                identity = key + "|" + sid
+                if not active:
+                    if signals.get(identity) != data["type"]:
+                        return
+                    self.model.normal(key, sid)
+                    self.model.log("signal_normal", kind=data["type"], source={"id":sid},
+                                   details={"alarm_key":key})
+                    await self.save()
+                    return
+                if identity in signals:
+                    if signals[identity] != data["type"]:
+                        raise HomeAssistantError("Ereignisgruppe und Quelle bereits belegt")
+                    return
+                if self.model.is_alarm(data["type"]):
+                    await self._raise_locked(data, user_id, identity)
+                    return
+                signals[identity] = data["type"]
+                data["direct_input"] = True
         if not self.model.is_alarm(data['type']):
             await self.simple_message(data)
             return
         async with self.lock:
+            await self._raise_locked(data, user_id)
+
+    async def _raise_locked(self, data, user_id, identity=None):
+        try:
             incident, result = self.model.raise_alarm(data)
+        except ValueError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        else:
+            if identity:
+                self.model.data["direct_signals"][identity] = data["type"]
             self.model.log("alarm_raised" if result == "new" else result, kind=data["type"], incident=incident,
                 source={"id": data.get("source_id", ""), **data, "name": data.get("source_name", "")}, user_id=user_id)
             await self.save()
@@ -313,6 +358,7 @@ class AlarmEngine:
                 for sid, source in i['sources'].items():
                     if source['active']:
                         self.model.end_source(i['id'], sid, user.id)
+                i["aborted"] = True
                 self.model.log('test_aborted', incident=i, user_id=user.id, user_name=user.name)
             if tests:
                 await self.save()
@@ -372,6 +418,11 @@ class AlarmEngine:
             return
         for d in list(self.model.data["devices"].values()):
             recovery_pending = self.model.data["leases"].get(d["id"], {}).get("incident_id") == "setup"
+            user = self.model.data["users"].get(d.get("user_id"))
+            if not recovery_pending and (
+                    self.model.active() or not d.get("enabled", True)
+                    or not user or not user.get("enabled", True) or d.get("setup_error")):
+                continue
             if ((self.missing_categories(d) or recovery_pending) and d["id"] not in self.setup_running and d["id"] not in self.output_tests
                     and time() >= d.get("setup_retry_at", 0)):
                 self.setup_running.add(d["id"])
@@ -403,14 +454,22 @@ class AlarmEngine:
         deadline = time() + 12
         while time() < deadline:
             if self.model.active() or self.sensor(d.get("volume_sensor")) != "0":
-                raise HomeAssistantError("Einrichtung unterbrochen; später automatisch fortsetzen")
+                raise HomeAssistantError("Einrichtung unterbrochen. Später erneut versuchen")
             done, _ = await asyncio.wait({future}, timeout=0.25)
             if done:
                 return
         raise asyncio.TimeoutError
 
-    def ensure_device_idle(self, device_id):
-        if device_id in self.setup_running or device_id in self.output_tests or device_id in self.model.data["leases"] or any(i.get("test_device") == device_id for i in self.model.active()):
+    def ensure_device_idle(self, device_id, *, allow_pending=False):
+        if device_id in self.setup_running:
+            raise HomeAssistantError("Kategorien werden eingerichtet. Bitte kurz warten.")
+        if device_id in self.output_tests:
+            raise HomeAssistantError("Zuerst die Ausgabeprobe dieses Geräts stoppen.")
+        if any(i.get("test_device") == device_id for i in self.model.active()):
+            raise HomeAssistantError("Zuerst den laufenden Gerätetest beenden.")
+        if allow_pending and self.model.data["leases"].get(device_id, {}).get("restore_pending"):
+            return
+        if device_id in self.model.data["leases"]:
             raise HomeAssistantError("Gerät wird gerade eingerichtet oder alarmiert. Zuerst den Test beenden bzw. die Alarmierung stoppen und die Wiederherstellung abwarten.")
 
     def ensure_test_ready(self, d):
@@ -429,7 +488,7 @@ class AlarmEngine:
                 self.setup_receipts[tag] = future
                 requests.append((channel, tag, future))
             if self.model.active() or self.sensor(d.get("volume_sensor")) != "0":
-                raise HomeAssistantError("Einrichtung unterbrochen; später automatisch fortsetzen")
+                raise HomeAssistantError("Einrichtung unterbrochen. Später erneut versuchen")
             async def send_one(channel, tag):
                 if self.model.active() or self.sensor(d.get("volume_sensor")) != "0":
                     return False
@@ -483,8 +542,12 @@ class AlarmEngine:
                     if device_id in self.model.data["leases"]:
                         d["setup_error"] = "Vorherige Lautstärke-Wiederherstellung nicht bestätigt. Automatischer neuer Versuch."
                         return
+                if scheduled and pending and pending.get("incident_id") == "setup":
+                    return
+                if not d.get("enabled", True) or not self.model.data["users"].get(d.get("user_id"), {}).get("enabled", True):
+                    return
                 if self.model.active():
-                    d["setup_error"] = "Nach Ende des aktiven Alarms automatisch fortsetzen."
+                    d["setup_error"] = "Nach Ende des aktiven Alarms erneut versuchen."
                     return
                 if not self.missing_categories(d):
                     d.pop("setup_error", None)
@@ -522,7 +585,7 @@ class AlarmEngine:
                         d.setdefault("category_setup", {})[channel] = {"state": "requested", "at": stamp()}
                 d.pop("setup_error", None)
         except asyncio.TimeoutError:
-            d["setup_error"] = "Keine Empfangsbestätigung; Handy öffnen. Automatischer neuer Versuch."
+            d["setup_error"] = "Keine Empfangsbestätigung. Handy öffnen und erneut versuchen."
         except Exception as err:
             d["setup_error"] = str(err)
         finally:
@@ -535,7 +598,7 @@ class AlarmEngine:
         profile = self.model.profile(kind)
         effective = dict(device)
         for key in ('push', 'sound', 'speech', 'popup'):
-            if not profile[key]:
+            if not profile[key] or (profile["mode"] == "message" and key in ("sound", "speech")):
                 effective[key] = False
         return effective
 
@@ -544,7 +607,9 @@ class AlarmEngine:
         return float(configured if configured is not None else device.get(
             'fire_seconds' if kind == 'FIRE' else 'intrusion_seconds', 5))
 
-    def speech_seconds(self, device, kind):
+    def speech_seconds(self, device, kind, text=None):
+        if text and self.model.profile(kind).get("auto_speech", True):
+            return estimate_speech_seconds(text)
         configured = self.model.profile(kind)['speech_seconds']
         return float(configured if configured is not None else device.get('speech_seconds', 8))
 
@@ -575,6 +640,14 @@ class AlarmEngine:
         self.running_cycles.add(incident_id)
         baselines = {}
         try:
+            # Give recipients an immediate visual alert if another operation
+            # owns the audio lock. Keep the same tag for the later loud update.
+            incident = self.model.data["incidents"].get(incident_id)
+            if (self.transport.locked() and incident and incident["status"] == "open"
+                    and not incident.get("test_device")):
+                await asyncio.gather(*(self.notify(d, incident, loud=False)
+                    for d in self.recipients(incident) if d.get("push") and d.get("sound")
+                    and d.get("platform") == "android" and self.device_active(d, incident)))
             while not self.stopping:
                 i = self.model.data["incidents"].get(incident_id)
                 if not i or i["status"] != "open":
@@ -595,6 +668,10 @@ class AlarmEngine:
                             continue
                         if d["id"] in baselines:
                             d["_audio_baseline"] = baselines[d["id"]]
+                        if (d["platform"] == "android" and not (d.get("popup") and d.get("browsers"))
+                                and (d.get("sound") or d.get("push")) and not i.get("test_device")
+                                and not any(row["device_id"] == d["id"] for row in i.get("delivery", []))):
+                            self.spawn(self.command(d, "command_screen_on"))
                         if d.get("popup"):
                             self.spawn(self.show_popup(d, i, launch=True))
                         playback_devices.append(d)
@@ -619,15 +696,20 @@ class AlarmEngine:
         if d.get("sound") and d["platform"] == "android":
             # Never change an unknown mode: exact restoration requires known enabled sensors.
             previous = self.model.data["leases"].get(d["id"]) or d.get("_audio_baseline")
+            if previous and previous.get("speech_only"):
+                previous = None
             ringer = previous["ringer"] if previous else self.sensor(d.get("ringer_sensor"))
             volume = previous["volume"] if previous else self.sensor(d.get("volume_sensor"))
             if ringer not in ("normal", "vibrate", "silent") or not str(volume).isdigit():
                 self.delivery(i, d, "audio_skipped", "Klingelmodus/Lautstärke unbekannt; Push bleibt aktiv")
+                if d.get("speech") and (not self.model.data["leases"].get(d["id"])
+                        or self.model.data["leases"][d["id"]].get("speech_only")):
+                    return await self.play_device(dict(d, sound=False, push=True), i)
                 await self.notify(d, i, loud=False)
                 return
             lease = self.model.data["leases"].get(d["id"])
             owner = self.model.data["incidents"].get(lease.get("incident_id")) if lease else None
-            keep_audio = bool(owner and owner["status"] == "open" and self.device_active(d, owner)
+            keep_audio = bool(owner and not lease.get("speech_only") and owner["status"] == "open" and self.device_active(d, owner)
                               and not lease.get("restore_pending"))
             if not keep_audio:
                 await self.restore_device(d)
@@ -640,8 +722,10 @@ class AlarmEngine:
             self.model.data["leases"][d["id"]] = {"ringer": ringer, "volume": int(volume), "incident_id": i["id"], "playback_id": uuid4().hex}
             await self.save()  # write recovery information BEFORE changing the phone
             if not keep_audio:
-                await self.command(d, "command_ringer_mode", command="normal")
-                await self.command(d, "command_volume_level", command=100, media_stream="notification_stream")
+                mode_ok = await self.command(d, "command_ringer_mode", command="normal")
+                volume_ok = await self.command(d, "command_volume_level", command=100, media_stream="notification_stream")
+                if not mode_ok or not volume_ok:
+                    self.delivery(i, d, "error", "Klingelmodus oder Lautstärke nicht angefordert")
                 await asyncio.sleep(0.5)
         if i["status"] != "open" or not self.device_active(d, i):
             await self.restore_device(d)
@@ -700,7 +784,7 @@ class AlarmEngine:
                         name=self.model.label(i['type']), site=i['site_id'], areas='. '.join(areas))
                     await self.command(d, "TTS", media_stream="alarm_stream_max", tts_text=text)
             if d.get("speech"):
-                await asyncio.sleep(self.speech_seconds(d, i['type']))
+                await asyncio.sleep(self.speech_seconds(d, i['type'], text))
             completed = True
         finally:
             if observer is not None:
@@ -748,7 +832,8 @@ class AlarmEngine:
         domain, _, service = action.partition(".")
         started = time()
         try:
-            await self.hass.services.async_call(domain, service, payload, blocking=True)
+            async with asyncio.timeout(8):
+                await self.hass.services.async_call(domain, service, payload, blocking=True)
             if incident:
                 self.delivery(incident, d, "requested", action)
             command = payload.get("message", "").startswith("command_") or payload.get("message") in ("TTS", "clear_notification")
@@ -1093,7 +1178,7 @@ class AlarmEngine:
 
     async def simple_message(self, data):
         data = dict(data)
-        self.model.log("message_raised", kind=data["type"], text=data.get("message", ""), source={"id": data.get("source_id", ""), "name": data.get("source_name", ""), **data}, details={"url": data.get("url", ""), "graph_entity": data.get("graph_entity", ""), "camera": data.get("camera", "")})
+        self.model.log("message_raised", kind=data["type"], text=data.get("message", ""), source={"id": data.get("source_id", ""), "name": data.get("source_name", ""), **data}, details={"alarm_key": data.get("alarm_key", ""), "direct_input": data.get("direct_input", False), "url": data.get("url", ""), "graph_entity": data.get("graph_entity", ""), "camera": data.get("camera", "")})
         await self.save()
         if data.get("graph_entity"):
             from .charts import history_image
@@ -1105,35 +1190,21 @@ class AlarmEngine:
         if data.get("camera") and not data.get("image"):
             data["image"] = "/api/camera_proxy/" + data["camera"]
         kind = data['type']
-        profile = self.model.profile(kind)
         source = {"id": data.get("source_id", ""), "name": data.get("source_name", ""), **data}
         for raw_device in self.model.recipients(kind):
             d = self.effective_device(raw_device, kind)
             if not self.device_active(d, {'type': kind}):
                 continue
-            # Ordinary messages never take over ongoing alarm audio or its popup.
-            interrupted = bool(self.primary_for_device(d) or self.model.data['leases'].get(d['id']) or d['id'] in self.output_tests)
-            quiet = bool(data.get('silent') or interrupted)
-            tone = bool(d.get('sound') and not quiet)
-            if (d.get('push') or tone) and d.get('platform') != 'browser':
-                payload = {"title": data.get("title", self.model.label(kind)), "message": data.get("message", ""),
-                           "data": {"channel": profile['channel'], "url": data.get("url") or "/alarm-system", "clickAction": data.get("url") or "/alarm-system"}}
+            # INFO and WARNING are visual, even for older audio-enabled profiles.
+            if d.get("push") and d.get("platform") != "browser":
+                url = data.get("url") or "/alarm-system"
+                payload = {"title": data.get("title", self.model.label(kind)),
+                           "message": data.get("message", ""),
+                           "data": {"channel": "Alarmstatus", "importance": "low",
+                                    "push": {"sound": "none"}, "url": url, "clickAction": url}}
                 if data.get("image"):
                     payload["data"]["image"] = data["image"]
-                if not tone:
-                    payload["data"]["push"] = {"sound": "none"}
-                    if d['platform'] == 'android':
-                        payload['data'].update(channel='Alarmstatus', importance='low')
                 await self.send(d, payload, source=source, kind=kind)
-            # Recheck after each transport await: a real alarm may have started.
-            if not self.message_outputs_available(d, kind):
-                continue
-            if d.get('speech') and not quiet and d.get('platform') == 'android':
-                template = profile['speech_template']
-                text = (data.get('message') or self.model.label(kind)) if template == DEFAULT_SPEECH_TEMPLATE else template.format(
-                    name=self.model.label(kind), site=self.model.data['site_id'], areas=data.get('area', ''))
-                # One utterance on the normal media stream, without changing phone volume.
-                await self.send(d, {'message': 'TTS', 'data': {'tts_text': text, 'media_stream': 'music_stream'}}, source=source, kind=kind)
             if d.get('popup') and self.message_outputs_available(d, kind):
                 await self.message_popup(d, data)
 

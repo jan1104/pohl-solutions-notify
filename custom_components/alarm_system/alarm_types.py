@@ -74,6 +74,11 @@ def normalize_alarm_type(kind, record):
         else:
             value = _seconds(value, field, maximum)
         result[field] = value
+    if mode == "alarm":
+        auto = record.get("auto_speech", record.get("speech_seconds") is None)
+        if type(auto) is not bool:
+            raise ValueError("Automatische Sprachzeit muss ein/aus sein")
+        result["auto_speech"] = auto
     result["speech_template"] = validate_speech_template(record.get("speech_template", DEFAULT_SPEECH_TEMPLATE))
     return result
 

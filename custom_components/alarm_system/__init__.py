@@ -76,9 +76,9 @@ async def async_setup_entry(hass, entry):
 
         hass.services.async_register(DOMAIN, "raise_alarm", dispatch, schema=vol.Schema({
             vol.Required("type"): str,
-            vol.Optional("alarm_key", default="message"): str,
+            vol.Optional("alarm_key"): str,
             vol.Optional("source_id", default="manual"): str,
-            vol.Optional("source_name"): str, vol.Optional("entity_id"): str,
+            vol.Optional("active"): bool, vol.Optional("source_name"): str, vol.Optional("entity_id"): str,
             vol.Optional("title"): str, vol.Optional("message"): str,
             vol.Optional("area"): str, vol.Optional("detection"): str,
             vol.Optional("camera"): str, vol.Optional("image"): str,
@@ -157,6 +157,15 @@ def get_engine(hass):
     return engine
 
 
+def required_tests(engine, device):
+    user = engine.model.data["users"].get(device["user_id"])
+    if user is None:
+        return {"FIRE", "INTRUSION"}
+    assigned = {kind for kind in user.get("types", []) if engine.model.is_alarm(kind)}
+    # Test assigned system alarms or one representative custom alarm.
+    return assigned.intersection({"FIRE", "INTRUSION"}) or set(sorted(assigned)[:1])
+
+
 def validate_manage_payload(engine, action, payload):
     """Validate nested identifiers before logging, saving or indexing configuration."""
     required = {
@@ -188,6 +197,7 @@ async def ws_get(hass, connection, msg):
     data = engine.model.snapshot()
     data.pop("leases", None)
     data.pop("suppressed", None)
+    data.pop("direct_signals", None)
     # Display names are refreshed from HA, not freely supplied identity labels.
     users = await hass.auth.async_get_users()
     names = {u.id: u.name or u.id for u in users}
@@ -207,11 +217,14 @@ async def ws_get(hass, connection, msg):
         for audit in i["audit"]:
             audit["name"] = resolve_name(audit.get("user_id"), names, data["users"], audit.get("name")) if audit.get("user_id") else "System"
     for d in data["devices"].values():
+        d["required_tests"] = sorted(required_tests(engine, d))
         d["setup_pending"] = engine.missing_categories(d)
         d["setup_running"] = d["id"] in engine.setup_running
         lease = engine.model.data["leases"].get(d["id"], {})
         d["setup_restore_pending"] = lease.get("incident_id") == "setup"
         d["restore_pending"] = bool(lease.get("restore_pending"))
+        if connection.user.is_admin and d["restore_pending"]:
+            d["restore_values"] = {k: lease[k] for k in ("volume", "ringer") if k in lease}
         d["setup_categories"] = engine.required_categories(d)
     if connection.user.is_admin:
         data["output_tests_blocked"] = ('Start-Wiederherstellung läuft' if engine.recovering else
@@ -264,6 +277,7 @@ async def ws_manage(hass, connection, msg):
                 raise HomeAssistantError('Alarmarten erst nach Ende aller Alarme und Wiederherstellungen ändern')
             try:
                 if action == 'alarm_type_upsert':
+                    prior = engine.model.data["alarm_types"].get(payload.get("id"))
                     profile = engine.model.upsert_alarm_type(payload)
                     profile_id = profile['id']
                 else:
@@ -273,7 +287,8 @@ async def ws_manage(hass, connection, msg):
                 raise HomeAssistantError(str(err)) from err
             for device in engine.model.data['devices'].values():
                 user = engine.model.data['users'].get(device.get('user_id'), {})
-                if profile_id in user.get('types', []):
+                if (profile_id in user.get('types', []) and action == 'alarm_type_upsert'
+                        and prior and any(prior[k] != profile[k] for k in ('push', 'sound', 'popup', 'speech'))):
                     device['tested'] = False
                     device.pop('tested_at', None)
                     device.pop('test_session', None)
@@ -331,16 +346,29 @@ async def ws_manage(hass, connection, msg):
                 raise HomeAssistantError("Unbekannte Alarmart")
             engine.model.data["users"][user.id] = {"id": user.id, "name": user.name or user.id,
                 "enabled": bool(payload.get("enabled", True)), "types": list(dict.fromkeys(payload.get("types", [])))}
-        elif action == "user_remove":
-            uid = payload["id"]
-            for device in engine.model.data["devices"].values():
-                if device["user_id"] == uid:
-                    engine.ensure_device_idle(device["id"])
-            for d in list(engine.model.data["devices"].values()):
-                if d["user_id"] == uid:
-                    await engine.restore_device(d)
-                    engine.model.data["devices"].pop(d["id"])
-            engine.model.data["users"].pop(uid, None)
+        elif action in ("user_remove", "device_remove"):
+            target = payload["id"]
+            devices = engine.model.data["devices"]
+            selected = [d for d in devices.values()
+                        if (d["user_id"] if action == "user_remove" else d["id"]) == target]
+            # Preflight the complete selection before mutating any assignment.
+            for d in selected:
+                did = d["id"]
+                lease = engine.model.data["leases"].get(did)
+                if lease and lease.get("restore_pending") and payload.get("manual_restore") is True:
+                    engine.ensure_device_idle(did, allow_pending=True)
+                    if engine.transport.locked() or engine.model.active():
+                        raise HomeAssistantError("Wiederherstellung oder Alarm läuft noch. Bitte erneut versuchen.")
+                else:
+                    engine.ensure_device_idle(did)
+            for d in selected:
+                lease = engine.model.data["leases"].pop(d["id"], None)
+                if lease:
+                    engine.model.log("manual_restore", device=d, user_id=connection.user.id,
+                        details={k: lease[k] for k in ("ringer", "volume") if k in lease})
+                del devices[d["id"]]
+            if action == "user_remove":
+                engine.model.data["users"].pop(target, None)
         elif action == "device_upsert":
             phones, browsers_found = connections(hass)
             payload = complete_device(payload, phones, browsers_found)
@@ -392,25 +420,19 @@ async def ws_manage(hass, connection, msg):
                     if field in old:
                         device[field] = old[field]
             engine.model.data["devices"][device_id] = device
-        elif action == "device_remove":
-            d = engine.model.data["devices"].get(payload["id"])
-            if d:
-                engine.ensure_device_idle(d["id"])
-                await engine.restore_device(d)
-                engine.model.data["devices"].pop(d["id"])
         elif action == "device_test_begin":
             engine.ensure_device_idle(payload["id"])
             d = engine.model.data["devices"][payload["id"]]
             if any(i.get("test_device") == d["id"] for i in engine.model.active()):
                 raise HomeAssistantError("Den laufenden Gerätetest zuerst beenden")
             d["test_session"] = uuid4().hex
-            d["tested"] = False
-            d.pop("tested_at", None)
+            # A voluntary recheck leaves the last verified configuration in service.
         elif action == "device_confirm":
             d = engine.model.data["devices"][payload["id"]]
             engine.ensure_test_ready(d)
-            if not d.get("test_session") or not {"FIRE", "INTRUSION"} <= completed_device_tests(engine.model.data, d):
-                raise HomeAssistantError("Feuer und Einbruch in dieser Prüfung testen und beenden")
+            required = required_tests(engine, d)
+            if not d.get("test_session") or not required <= completed_device_tests(engine.model.data, d):
+                raise HomeAssistantError("Die zugeordneten Alarme zuerst testen und beenden")
             d["tested"] = True
             d["tested_at"] = stamp()
         elif action == "settings":
@@ -428,6 +450,8 @@ async def ws_manage(hass, connection, msg):
                      "name": payload.get("name", ""), "user_id": payload.get("user_id", ""),
                      "types": payload.get("types", []), "enabled": payload.get("enabled"), "retention_mode": payload.get("retention_mode", "")})
         await engine.save()
+    if action == "device_test_begin":
+        engine.schedule_category_setup()
     if action == "device_setup":
         await engine.prepare_categories(payload["id"])
     elif action == "device_test":
@@ -448,7 +472,7 @@ async def ws_manage(hass, connection, msg):
             text="Gerätetest", details={"test": True})
         await engine.save()
         engine.spawn(engine.cycle(i["id"]))
-    if action in ("user_upsert", "device_upsert", "device_confirm"):
+    if action in ("user_upsert", "device_confirm"):
         engine.schedule_category_setup()
     # Newly added/confirmed recipients get a snapshot of current incidents.
     if action in ("device_confirm", "user_upsert"):

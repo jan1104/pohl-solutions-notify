@@ -272,20 +272,14 @@ class MessageOutputIntegration(unittest.IsolatedAsyncioTestCase):
     def configure(self, **flags):
         self.engine.model.upsert_alarm_type({'id': 'INFO', **flags})
 
-    async def test_message_speech_works_without_push_and_without_incident_or_volume_commands(self):
-        self.configure(push=False, speech=True)
-        await self.engine.dispatch({'type': 'INFO', 'message': 'Garagentor offen'})
-        payload = self.engine.send.await_args.args[1]
-        self.assertEqual(payload, {'message': 'TTS', 'data': {'tts_text': 'Garagentor offen', 'media_stream': 'music_stream'}})
-        self.assertEqual(self.engine.send.await_count, 1)
+    async def test_legacy_info_voice_never_starts_audio(self):
+        for template in ("", "{name}: {areas}"):
+            self.configure(push=False, speech=True, speech_template=template)
+            await self.engine.dispatch({"type": "INFO", "message": "Garagentor offen"})
+        self.engine.send.assert_not_awaited()
         self.engine.command.assert_not_awaited()
         self.assertFalse(self.engine.model.active())
-        self.assertFalse(self.engine.model.data['leases'])
-
-    async def test_message_custom_speech_template_is_expanded(self):
-        self.configure(push=False, speech=True, speech_template='{name}: {areas} am Standort {site}')
-        await self.engine.simple_message({'type': 'INFO', 'message': 'Text', 'area': 'Küche'})
-        self.assertEqual(self.engine.send.await_args.args[1]['data']['tts_text'], 'Information: Küche am Standort TEST')
+        self.assertFalse(self.engine.model.data["leases"])
 
     async def test_device_speech_off_and_non_android_prevent_tts(self):
         self.configure(push=False, speech=True)
@@ -295,9 +289,9 @@ class MessageOutputIntegration(unittest.IsolatedAsyncioTestCase):
                 await self.engine.simple_message({'type': 'INFO', 'message': 'Text'})
         self.engine.send.assert_not_awaited()
 
-    async def test_normal_message_sound_respects_profile_device_and_silent(self):
+    async def test_messages_always_use_quiet_channel(self):
         self.configure(sound=True)
-        for device_sound, silent, audible in [(True, False, True), (False, False, False), (True, True, False)]:
+        for device_sound, silent, audible in [(True, False, False), (False, False, False), (True, True, False)]:
             self.device['sound'] = device_sound
             await self.engine.simple_message({'type': 'INFO', 'message': 'Text', 'silent': silent})
             payload = self.engine.send.await_args.args[1]['data']
@@ -358,12 +352,11 @@ class MessageOutputIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.send.await_count, 1)
         self.assertEqual(self.engine.send.await_args.args[0]['id'], 'phone')
 
-    async def test_warning_can_speak_without_enabling_other_outputs(self):
+    async def test_legacy_voice_only_warning_stays_silent(self):
         self.engine.model.data['users']['user']['types'] = ['WARNING']
         self.engine.model.upsert_alarm_type({'id': 'WARNING', 'push': False, 'speech': True})
         await self.engine.dispatch({'type': 'WARNING', 'message': 'Fenster noch offen'})
-        self.assertEqual(self.engine.send.await_count, 1)
-        self.assertEqual(self.engine.send.await_args.args[1]['data']['tts_text'], 'Fenster noch offen')
+        self.engine.send.assert_not_awaited()
 
 
 class AutomaticSourceGroupingIntegration(unittest.IsolatedAsyncioTestCase):
@@ -442,14 +435,14 @@ class BuiltinTimingIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.speech_seconds(self.device, 'FIRE'), 10)
         self.assertEqual(self.engine.speech_seconds(second, 'FIRE'), 2)
 
-    async def test_saved_profile_times_apply_to_all_devices_and_require_retest(self):
+    async def test_saved_profile_times_apply_to_all_devices_without_revoking_device(self):
         second = {**self.device, 'id': 'second', 'fire_seconds': 4, 'speech_seconds': 2}
         self.engine.model.data['devices']['second'] = second
         await CustomAlarmIntegration.manage(self, 'alarm_type_upsert', {'id': 'FIRE', 'tone_seconds': 6, 'speech_seconds': 3})
         for device in (self.device, second):
             self.assertEqual(self.engine.tone_seconds(device, 'FIRE'), 6)
             self.assertEqual(self.engine.speech_seconds(device, 'FIRE'), 3)
-            self.assertFalse(device['tested'])
+            self.assertTrue(device['tested'])
         self.assertEqual(self.device['fire_seconds'], 11)
         self.assertEqual(self.engine.tone_seconds(self.device, 'INTRUSION'), 9)
         self.assertEqual(self.engine.speech_seconds(self.device, 'INTRUSION'), 10)
